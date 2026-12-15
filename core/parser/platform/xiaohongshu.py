@@ -262,6 +262,104 @@ class XiaohongshuParser(BaseVideoParser):
                 return await response.text(), str(response.url)
             raise RuntimeError(f"无法获取页面内容，状态码: {response.status}")
 
+    @staticmethod
+    def _normalize_js_literal(raw: str) -> str:
+        """将状态文本中的 JS 字面量规范化为合法 JSON，不改动字符串内容。"""
+        identifier_pattern = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+        result: List[str] = []
+        index = 0
+        length = len(raw)
+        in_string = False
+        quote_char = ""
+        escape_next = False
+
+        def find_closing(start: int, open_char: str, close_char: str) -> int:
+            depth = 0
+            quote = ""
+            escaped = False
+            for pos in range(start, length):
+                char = raw[pos]
+                if quote:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = ""
+                    continue
+                if char in ('"', "'"):
+                    quote = char
+                    continue
+                if char == open_char:
+                    depth += 1
+                elif char == close_char:
+                    depth -= 1
+                    if depth == 0:
+                        return pos + 1
+            return length
+
+        while index < length:
+            char = raw[index]
+            if in_string:
+                result.append(char)
+                if escape_next:
+                    escape_next = False
+                elif char == "\\":
+                    escape_next = True
+                elif char == quote_char:
+                    in_string = False
+                index += 1
+                continue
+            if char in ('"', "'"):
+                in_string = True
+                quote_char = char
+                result.append(char)
+                index += 1
+                continue
+            if char.isascii() and (char.isalpha() or char in "_$"):
+                match = identifier_pattern.match(raw, index)
+                token = match.group(0)
+                if token in ("undefined", "NaN", "Infinity"):
+                    if token == "Infinity" and result and result[-1] == "-":
+                        result.pop()
+                    result.append("null")
+                    index = match.end()
+                    continue
+                if token == "new":
+                    constructor_pos = match.end()
+                    while constructor_pos < length and raw[constructor_pos].isspace():
+                        constructor_pos += 1
+                    constructor_match = identifier_pattern.match(raw, constructor_pos)
+                    constructor = constructor_match.group(0) if constructor_match else ""
+                    if constructor in ("Set", "Map", "Date"):
+                        call_pos = constructor_match.end()
+                        while call_pos < length and raw[call_pos].isspace():
+                            call_pos += 1
+                        if call_pos < length and raw[call_pos] == "(":
+                            end = find_closing(call_pos, "(", ")")
+                            inner = raw[call_pos + 1 : end - 1].strip()
+                        else:
+                            end = constructor_match.end()
+                            inner = ""
+                        if constructor == "Set":
+                            result.append(
+                                XiaohongshuParser._normalize_js_literal(inner)
+                                if inner.startswith("[")
+                                else "[]"
+                            )
+                        elif constructor == "Map":
+                            result.append("{}")
+                        else:
+                            result.append("null")
+                        index = end
+                        continue
+                result.append(token)
+                index = match.end()
+                continue
+            result.append(char)
+            index += 1
+        return "".join(result)
+
     def _extract_initial_state(self, html: str) -> dict:
         """从HTML中提取window.__INITIAL_STATE__的JSON数据
 
@@ -277,8 +375,7 @@ class XiaohongshuParser(BaseVideoParser):
         pattern = r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>"
         match = re.search(pattern, html, re.DOTALL)
         if match:
-            json_str = match.group(1)
-            json_str = re.sub(r"\bundefined\b", "null", json_str)
+            json_str = self._normalize_js_literal(match.group(1))
             try:
                 return json.loads(json_str)
             except json.JSONDecodeError:
@@ -335,8 +432,7 @@ class XiaohongshuParser(BaseVideoParser):
         if brace_count != 0:
             raise RuntimeError("无法找到完整的JSON对象")
 
-        json_str = html[json_start:json_end]
-        json_str = re.sub(r"\bundefined\b", "null", json_str)
+        json_str = self._normalize_js_literal(html[json_start:json_end])
 
         try:
             return json.loads(json_str)
