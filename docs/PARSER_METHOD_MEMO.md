@@ -1078,11 +1078,11 @@ twitter.com / x.com
   ↓
 优先请求 FxTwitter
   ├─ 成功 -> 使用公开聚合结构
-  ├─ 目标不可用 -> 不回退
+  ├─ 目标不可用 -> 回退 vxTwitter
   └─ 服务不可用 -> 回退 Guest GraphQL
 ```
 
-FxTwitter 可直接提供推文、作者、引用推文与媒体结构，作为首选路径。回退条件从严：FxTwitter 明确返回目标不可用时，通常说明内容本身不可访问，不再改用官方接口；仅在网络错误、超时或服务端错误时进入 Guest GraphQL。
+FxTwitter 可直接提供推文、作者、引用推文与媒体结构，作为首选路径。FxTwitter 对 R-18 等年龄限制内容会返回 404，因此目标不可用时再请求 vxTwitter 公共接口；仅当回退仍失败时保留原始失败结果。网络错误、超时或服务端错误时进入 Guest GraphQL。vxTwitter 请求使用固定的简洁 User-Agent，避免浏览器 User-Agent 触发 Cloudflare 挑战。两者均为第三方公开聚合服务，无可用性承诺，推文 ID 会发送给对应服务；vxTwitter 回退为单次请求，失败时保留 FxTwitter 原始错误。
 
 ```text
 guest/activate.json
@@ -1098,16 +1098,16 @@ GraphQL 响应嵌套较深且路径不固定，解析器递归查找带有 tweet
 
 ### 字段与媒体
 
-- 图片取原图地址。
-- 视频与动图从 variants 中选择较高质量的 MP4，并设置 `video_force_download`。
-- 引用推文作为正文补充保留。
-- X Article 从 `tweet.article.title` 提取标题。按正文块的实体引用和媒体编号匹配段落中的图片与图注，媒体清单顺序可以与正文不同。
+- 图片取原图地址，vxTwitter 对 `pbs.twimg.com/media/` 地址补充或替换 `name=orig`。
+- 视频与动图在 FxTwitter／GraphQL 路径下从 variants 中选择较高质量的 MP4，并设置 `video_force_download`；vxTwitter 路径映射 `media_extended` 中 `video`／`gif` 的 `url`、`thumbnail_url` 与 `duration_millis`，缺失时回退 `mediaURLs`。
+- 引用推文作为正文补充保留；vxTwitter 从 `qrt` 读取正文、作者、时间与回复对象，主推与引用推文的作者、时间按既有规则合并。
+- X Article 从 FxTwitter 响应的 `tweet.article.title` 提取标题。按正文块的实体引用和媒体编号匹配段落中的图片与图注，媒体清单顺序可以与正文不同。
 
 没有图片和视频但有正文的推文同样视为解析成功。
 
 ### 评论
 
-主推仍使用现有 FxTwitter／Guest 路径。有效热评条数大于 0 时额外请求当前 `x.com` 作品页，复用 `proxy.twitter.parse`；响应上限 8 MiB，只允许有限次同主机、同目标推文的跳转。只收集内联脚本中的 `kind:"Result.Ok",value:`，用 JSON 解码器静态解出字符串，再读取 `threaded_conversation_with_injections_v2`，不执行脚本。
+主推使用 FxTwitter 优先，vxTwitter／Guest GraphQL 回退的路径。有效热评条数大于 0 时额外请求当前 `x.com` 作品页，复用 `proxy.twitter.parse`；响应上限 8 MiB，只允许有限次同主机、同目标推文的跳转。只收集内联脚本中的 `kind:"Result.Ok",value:`，用 JSON 解码器静态解出字符串，再读取 `threaded_conversation_with_injections_v2`，不执行脚本。
 
 仅接受 `reply_to_results.rest_id` 与目标推文 ID 一致的直接回复，按 `rest_id` 去重并保留首屏顺序。正文、时间、赞数、作者分别来自 `details.full_text`、`details.created_at_ms`、`counts.favorite_count`、`core.user_results.result`。主推、推荐、子回复及其他会话不进入评论；不跟分页游标，不声明全量或官方热评。页面失败或结构变化只影响评论，保留主推及媒体，取消向上传播。
 

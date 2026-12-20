@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Optional, Dict, Any, List
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 import aiohttp
 
@@ -405,6 +405,140 @@ class TwitterParser(BaseVideoParser):
                 )
 
     @staticmethod
+    def _vxtwitter_author(data: Dict[str, Any]) -> str:
+        """格式化 vxTwitter 作者信息。"""
+        name = str(data.get("user_name") or "").strip()
+        screen_name = str(data.get("user_screen_name") or "").strip()
+        if name and screen_name:
+            return f"{name}(@{screen_name})"
+        return name or screen_name
+
+    def _extract_vxtwitter_quote(self, quote: Any) -> Dict[str, str]:
+        """提取 vxTwitter 引用推文信息，供既有 desc 合并使用。"""
+        if not isinstance(quote, dict):
+            return {}
+        quote_text = str(quote.get("text") or "").strip()
+        if not quote_text:
+            return {}
+        name = str(quote.get("user_name") or "").strip()
+        screen_name = str(quote.get("user_screen_name") or "").strip()
+        author = f"{name}(@{screen_name})" if name and screen_name else (name or screen_name)
+        return {
+            "text": quote_text,
+            "author": author,
+            "timestamp": self._parse_twitter_date(quote.get("date")),
+            "reply_to": str(quote.get("replyingTo") or "").strip(),
+        }
+
+    @staticmethod
+    def _vxtwitter_image_url(url: str) -> str:
+        """为 vxTwitter 返回的媒体原图地址补充 orig 参数。"""
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return url
+        if parsed.hostname != "pbs.twimg.com" or not parsed.path.startswith("/media/"):
+            return url
+        query = [
+            (key, value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if key != "name"
+        ]
+        query.append(("name", "orig"))
+        return parsed._replace(query=urlencode(query)).geturl()
+
+    def _parse_vxtwitter_response(
+        self,
+        data: Any,
+        expected_tweet_id: str = "",
+    ) -> Dict[str, Any]:
+        """从 vxTwitter 响应中提取统一媒体结构。"""
+        if not isinstance(data, dict) or not data.get("tweetID"):
+            raise RuntimeError("vxTwitter响应不是有效推文")
+        actual_id = str(data.get("tweetID") or "").strip()
+        if expected_tweet_id and actual_id != str(expected_tweet_id):
+            raise RuntimeError("vxTwitter响应不是请求的目标推文")
+        text = str(data.get("text") or "")
+        quote = self._extract_vxtwitter_quote(data.get("qrt"))
+        desc = self._build_tweet_desc(text, quote)
+        author = self._vxtwitter_author(data)
+        avatar = profile_image_url(data, "user_profile_image_url", hosts=("twimg.com",))
+        if "_normal." in avatar:
+            avatar = avatar.replace("_normal.", "_200x200.", 1)
+        images: List[str] = []
+        videos: List[Dict[str, Any]] = []
+        media_extended = data.get("media_extended")
+        if media_extended is None:
+            media_extended = []
+        elif not isinstance(media_extended, list):
+            raise RuntimeError("vxTwitter响应媒体字段格式异常")
+        for media in media_extended:
+            if not isinstance(media, dict):
+                continue
+            media_type = media.get("type")
+            media_url = media.get("url")
+            if not isinstance(media_url, str) or not media_url:
+                continue
+            if media_type in ("image", "photo"):
+                images.append(self._vxtwitter_image_url(media_url))
+            elif media_type in ("video", "gif"):
+                try:
+                    duration = max(0, int(media.get("duration_millis") or 0)) // 1000
+                except (TypeError, ValueError):
+                    duration = 0
+                videos.append({
+                    "url": media_url,
+                    "thumbnail": str(media.get("thumbnail_url") or ""),
+                    "duration": duration,
+                })
+        if not images and not videos:
+            media_urls = data.get("mediaURLs")
+            if media_urls is None:
+                media_urls = []
+            elif not isinstance(media_urls, list):
+                raise RuntimeError("vxTwitter响应媒体字段格式异常")
+            for media_url in media_urls:
+                if not isinstance(media_url, str) or not media_url:
+                    continue
+                if ".mp4" in media_url:
+                    videos.append({"url": media_url, "thumbnail": "", "duration": 0})
+                else:
+                    images.append(self._vxtwitter_image_url(media_url))
+        timestamp = self._parse_twitter_date(data.get("date"))
+        return {
+            "images": images,
+            "videos": videos,
+            "summary_subtype": "post",
+            "title": f"{author} 的推文" if author else "Twitter 推文",
+            "text": desc,
+            "author": self._combine_parenthetical(author, quote.get("author", "")),
+            "author_avatar_url": avatar,
+            "timestamp": self._combine_parenthetical(
+                timestamp, quote.get("timestamp", "")
+            ),
+        }
+
+    async def _fetch_vxtwitter_info(
+        self, session: aiohttp.ClientSession, tweet_id: str
+    ) -> Dict[str, Any]:
+        """使用 vxTwitter 公共接口回退获取敏感/年龄限制推文。"""
+        api_url = f"https://api.vxtwitter.com/status/{tweet_id}"
+        headers = {
+            "User-Agent": "AstrBotMediaParser",
+            "Accept": "application/json",
+        }
+        proxy = self.proxy_url if self.use_parse_proxy else None
+        async with session.get(
+            api_url,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=30),
+            proxy=proxy,
+        ) as response:
+            response.raise_for_status()
+            data = await response.json(content_type=None)
+        return self._parse_vxtwitter_response(data, tweet_id)
+
+    @staticmethod
     def _best_video_variant(media: Dict[str, Any]) -> Optional[str]:
         """按 bitrate 选择最佳 mp4 变体。"""
         video_info = media.get("video_info") or {}
@@ -701,9 +835,25 @@ class TwitterParser(BaseVideoParser):
     async def _fetch_media_info(
         self, session: aiohttp.ClientSession, tweet_id: str
     ) -> Dict[str, Any]:
-        """优先 FxTwitter；仅服务不可达/服务端错误时回退 Guest GraphQL。"""
+        """优先 FxTwitter；目标不可用时回退 vxTwitter，服务不可用时回退 Guest GraphQL。"""
         try:
             return await self._fetch_fxtwitter_info(session, tweet_id)
+        except FxTwitterTweetUnavailableError as e:
+            logger.warning(f"FxTwitter未能获取目标推文，尝试vxTwitter回退: {e}")
+            try:
+                return await self._fetch_vxtwitter_info(session, tweet_id)
+            except asyncio.CancelledError:
+                raise
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                aiohttp.ServerTimeoutError,
+                TypeError,
+                ValueError,
+                RuntimeError,
+            ) as vx_error:
+                logger.debug(f"vxTwitter回退失败，保留FxTwitter错误: {type(vx_error).__name__}: {vx_error}")
+                raise e
         except FxTwitterServiceUnavailableError as e:
             logger.warning(f"FxTwitter不可用，尝试GraphQL回退: {e}")
             return await self._fetch_graphql_info(session, tweet_id)
