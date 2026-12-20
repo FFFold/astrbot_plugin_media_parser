@@ -38,7 +38,7 @@
 - TikTok：支持 视频 / 图片 / 文本 / 热评；覆盖短链、视频和图集作品页，使用独立解析器和代理开关。
 - YouTube：支持 视频 / 文本 / 热评；覆盖 `watch`、`shorts`、`youtu.be`、`embed` 等单视频链接，通过内置播放器接口获取短时效直链。
 - Steam：支持 视频 / 图片 / 文本 / 热评；通过 Steam `appdetails` 接口解析游戏页，可选委托小黑盒完整游戏路径补充统计信息；指南与创意工坊物品、合集从社区详情页读取正文、预览图与首屏评论。
-- Twitter/X：支持 视频 / 图片 / 文本 / 热评；优先 FxTwitter/FxEmbed，服务不可用时回退 Guest GraphQL。 评论来自当前匿名网页下发的首屏直接回复，校验父推文 ID，不翻页。
+- Twitter/X：支持 视频 / 图片 / 文本 / 热评；优先 FxTwitter/FxEmbed，仅在 HTTP 404 时尝试 vxTwitter，服务不可用时回退 Guest GraphQL。评论来自当前匿名网页下发的首屏直接回复，校验父推文 ID，不翻页。
 - Pixiv：支持 图片 / 文本 / 热评；覆盖插画和漫画作品页、多页原图候选、Cookie 访问限制与解析/图片代理。
 - GitHub：支持 文本 / 图片 / 热评；官方匿名接口读取公开仓库概况和指定 Issue，仓库可发送 README 截图，普通评论仅适用于 Issue。
 - GitLab：支持 文本 / 图片 / 热评；匿名接口读取 gitlab.com 公开项目概况和 Issue，仓库可发送 README 截图，讨论只适用于 Issue。
@@ -117,7 +117,7 @@ astrbot_plugin_media_parser/
     │       ├── tiktok.py            # TikTok 视频/图集解析器
     │       ├── youtube.py           # YouTube 视频解析器
     │       ├── steam.py             # Steam 游戏页、指南与创意工坊解析器
-    │       ├── twitter.py           # Twitter/X 解析器（FxTwitter + Guest GraphQL）
+    │       ├── twitter.py           # Twitter/X 解析器（FxTwitter + vxTwitter + Guest GraphQL）
     │       ├── pixiv.py             # Pixiv 插画/漫画解析器
     │       ├── github.py            # GitHub 公开仓库概况解析器
     │       └── gitlab.py            # GitLab 仓库概况、Issue 与讨论

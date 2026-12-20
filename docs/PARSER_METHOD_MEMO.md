@@ -1080,11 +1080,12 @@ twitter.com / x.com
   ↓
 优先请求 FxTwitter
   ├─ 成功 -> 使用公开聚合结构
-  ├─ 目标不可用 -> 不回退
+  ├─ HTTP 404 -> 单次尝试 vxTwitter，失败时保留原始 404
+  ├─ 其他 4xx、响应格式或推文身份异常 -> 保留原始失败
   └─ 服务不可用 -> 回退 Guest GraphQL
 ```
 
-FxTwitter 可直接提供推文、作者、引用推文与媒体结构，作为首选路径。回退条件从严：FxTwitter 明确返回目标不可用时，通常说明内容本身不可访问，不再改用官方接口；仅在网络错误、超时或服务端错误时进入 Guest GraphQL。
+FxTwitter 对部分年龄限制推文可能返回 HTTP 404，已删除的推文等也可能返回相同状态。仅此时尝试一次 vxTwitter，使用固定的简洁 User-Agent，复用解析代理且不跟随重定向。备用响应必须匹配目标推文 ID，并含有效正文、引用正文或可用媒体，否则保留原始 404。两者均为第三方公开聚合服务，推文 ID 会发送给对应服务，无法保证内容可用。FxTwitter 网络错误、超时或服务端错误仍按原有重试策略回退 Guest GraphQL。
 
 ```text
 guest/activate.json
@@ -1100,16 +1101,16 @@ GraphQL 响应嵌套较深且路径不固定，解析器递归查找带有 tweet
 
 ### 字段与媒体
 
-- 图片取原图地址。
-- 视频与动图从 variants 中选择较高质量的 MP4，并设置 `video_force_download`。
-- 引用推文作为正文补充保留。
-- X Article 从 `tweet.article.title` 提取标题。按正文块的实体引用和媒体编号匹配段落中的图片与图注，媒体清单顺序可以与正文不同。
+- vxTwitter 优先读取 `media_extended`，未取得有效媒体时再读取 `mediaURLs`。图片和视频封面仅接受 `pbs.twimg.com` 的 HTTPS 地址，`/media/` 下的图片补充或替换 `name=orig`。
+- 视频与动图设置 `video_force_download`。FxTwitter 使用响应中的视频地址，GraphQL 从 variants 中选择较高质量的 MP4。vxTwitter 仅接受 `video.twimg.com` 上的 HTTPS MP4 地址，保留签名参数，并从 `thumbnail_url` 与 `duration_millis` 读取封面与时长。
+- 引用推文作为正文补充保留；vxTwitter 从 `qrt` 读取正文、作者、时间与回复对象，主推与引用推文的作者、时间按既有规则合并。
+- X Article 从 FxTwitter 响应的 `tweet.article.title` 提取标题。按正文块的实体引用和媒体编号匹配段落中的图片与图注，媒体清单顺序可以与正文不同。
 
 没有图片和视频但有正文的推文同样视为解析成功。
 
 ### 评论
 
-主推仍使用现有 FxTwitter／Guest 路径。有效热评条数大于 0 时额外请求当前 `x.com` 作品页，复用 `proxy.twitter.parse`；响应上限 8 MiB，只允许有限次同主机、同目标推文的跳转。只收集内联脚本中的 `kind:"Result.Ok",value:`，用 JSON 解码器静态解出字符串，再读取 `threaded_conversation_with_injections_v2`，不执行脚本。
+主推使用 FxTwitter 优先，vxTwitter／Guest GraphQL 回退的路径。有效热评条数大于 0 时额外请求当前 `x.com` 作品页，复用 `proxy.twitter.parse`；响应上限 8 MiB，只允许有限次同主机、同目标推文的跳转。只收集内联脚本中的 `kind:"Result.Ok",value:`，用 JSON 解码器静态解出字符串，再读取 `threaded_conversation_with_injections_v2`，不执行脚本。
 
 仅接受 `reply_to_results.rest_id` 与目标推文 ID 一致的直接回复，按 `rest_id` 去重并保留首屏顺序。正文、时间、赞数、作者分别来自 `details.full_text`、`details.created_at_ms`、`counts.favorite_count`、`core.user_results.result`。主推、推荐、子回复及其他会话不进入评论；不跟分页游标，不声明全量或官方热评。页面失败或结构变化只影响评论，保留主推及媒体，取消向上传播。
 

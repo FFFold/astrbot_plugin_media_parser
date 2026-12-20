@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Optional, Dict, Any, List
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 import aiohttp
 
@@ -24,6 +24,10 @@ class FxTwitterServiceUnavailableError(RuntimeError):
 
 class FxTwitterTweetUnavailableError(RuntimeError):
     """FxTwitter 可访问，但目标推文不可用或响应不是目标内容。"""
+
+
+class FxTwitterNotFoundError(FxTwitterTweetUnavailableError):
+    """FxTwitter 明确返回 HTTP 404，允许尝试备用接口。"""
 
 
 class _ReplyPage(HTMLParser):
@@ -298,15 +302,19 @@ class TwitterParser(BaseVideoParser):
         return str(tweet.get("text", "") or "")
 
     @staticmethod
-    def _fxtwitter_author(author_info: Dict[str, Any]) -> str:
-        """格式化 FxTwitter 作者信息。"""
+    def _format_author(name: Any, screen_name: Any) -> str:
+        """按统一格式展示作者昵称和账号。"""
+        name = name.strip() if isinstance(name, str) else ""
+        screen_name = screen_name.strip() if isinstance(screen_name, str) else ""
+        if name and screen_name:
+            return f"{name}(@{screen_name})"
+        return name or screen_name
+
+    def _fxtwitter_author(self, author_info: Dict[str, Any]) -> str:
+        """提取 FxTwitter 作者信息。"""
         if not isinstance(author_info, dict):
             return ""
-        author_name = author_info.get("name", "")
-        author_username = author_info.get("screen_name", "")
-        if author_name and author_username:
-            return f"{author_name}(@{author_username})"
-        return author_name or author_username
+        return self._format_author(author_info.get("name"), author_info.get("screen_name"))
 
     @staticmethod
     def _apply_display_text_range(text: str, display_range: Any) -> str:
@@ -379,6 +387,8 @@ class TwitterParser(BaseVideoParser):
                     data = await response.json()
                     return self._parse_fxtwitter_response(data, tweet_id)
             except aiohttp.ClientResponseError as e:
+                if e.status == 404:
+                    raise FxTwitterNotFoundError(f"HTTP {e.status} {e.message}") from e
                 if e.status < 500:
                     raise FxTwitterTweetUnavailableError(
                         f"HTTP {e.status} {e.message}"
@@ -403,6 +413,140 @@ class TwitterParser(BaseVideoParser):
                 raise FxTwitterServiceUnavailableError(
                     f"{error_msg}（已重试{max_retries}次）"
                 )
+
+    def _vxtwitter_post(self, data: Any) -> Dict[str, str]:
+        """提取 vxTwitter 主推和引用推文中可展示的字段。"""
+        if not isinstance(data, dict):
+            return {}
+
+        def field(key: str) -> str:
+            value = data.get(key)
+            return value.strip() if isinstance(value, str) else ""
+
+        return {
+            "text": field("text"),
+            "author": self._format_author(field("user_name"), field("user_screen_name")),
+            "timestamp": self._parse_twitter_date(field("date")),
+            "reply_to": field("replyingTo"),
+        }
+
+    @staticmethod
+    def _vxtwitter_media_url(value: Any, *, video: bool = False) -> str:
+        """只接受对应媒体主机的 HTTPS 地址，视频保留原始签名参数。"""
+        if not isinstance(value, str) or re.search(r"[\s\\\x00-\x1f\x7f]", value):
+            return ""
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return ""
+        host = "video.twimg.com" if video else "pbs.twimg.com"
+        if (
+            parsed.scheme != "https" or parsed.netloc.lower() != host
+            or not parsed.path or parsed.path.endswith("/")
+        ):
+            return ""
+        if video:
+            return value if parsed.path.lower().endswith(".mp4") else ""
+        if not parsed.path.startswith("/media/"):
+            return value
+        query = [
+            (key, item)
+            for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+            if key != "name"
+        ]
+        query.append(("name", "orig"))
+        return parsed._replace(query=urlencode(query)).geturl()
+
+    def _parse_vxtwitter_response(
+        self, data: Any, expected_tweet_id: str
+    ) -> Dict[str, Any]:
+        """校验备用接口的目标和有效内容，失败时由调用方保留原始错误。"""
+        if (
+            not isinstance(data, dict)
+            or str(data.get("tweetID") or "").strip() != expected_tweet_id
+        ):
+            raise RuntimeError("vxTwitter 响应不是请求的目标推文")
+        post = self._vxtwitter_post(data)
+        quote = self._vxtwitter_post(data.get("qrt"))
+        if not quote.get("text"):
+            quote = {}
+        desc = self._build_tweet_desc(post["text"], quote)
+        author = post["author"]
+        avatar = profile_image_url(data, "user_profile_image_url", hosts=("twimg.com",))
+        avatar = avatar.replace("_normal.", "_200x200.", 1)
+        images: List[str] = []
+        videos: List[Dict[str, Any]] = []
+        extended = data.get("media_extended")
+        if extended is not None and not isinstance(extended, list):
+            raise RuntimeError("vxTwitter 响应媒体字段格式异常")
+        for media in extended or []:
+            if not isinstance(media, dict):
+                continue
+            media_type = media.get("type")
+            if media_type in ("image", "photo"):
+                image = self._vxtwitter_media_url(media.get("url"))
+                if image:
+                    images.append(image)
+            elif media_type in ("video", "gif"):
+                video = self._vxtwitter_media_url(media.get("url"), video=True)
+                if not video:
+                    continue
+                try:
+                    duration = max(0, int(media.get("duration_millis") or 0)) // 1000
+                except (TypeError, ValueError, OverflowError):
+                    duration = 0
+                videos.append({
+                    "url": video,
+                    "thumbnail": self._vxtwitter_media_url(media.get("thumbnail_url")),
+                    "duration": duration,
+                })
+
+        if not images and not videos:
+            urls = data.get("mediaURLs")
+            if urls is not None and not isinstance(urls, list):
+                raise RuntimeError("vxTwitter 响应媒体字段格式异常")
+            for url in urls or []:
+                if image := self._vxtwitter_media_url(url):
+                    images.append(image)
+                elif video := self._vxtwitter_media_url(url, video=True):
+                    videos.append({"url": video, "thumbnail": "", "duration": 0})
+
+        if not desc and not images and not videos:
+            raise RuntimeError("vxTwitter 响应中没有有效的推文内容")
+        return {
+            "images": images,
+            "videos": videos,
+            "summary_subtype": "post",
+            "title": f"{author} 的推文" if author else "Twitter 推文",
+            "text": desc,
+            "author": self._combine_parenthetical(author, quote.get("author", "")),
+            "author_avatar_url": avatar,
+            "timestamp": self._combine_parenthetical(
+                post["timestamp"], quote.get("timestamp", "")
+            ),
+        }
+
+    async def _fetch_vxtwitter_info(
+        self, session: aiohttp.ClientSession, tweet_id: str
+    ) -> Dict[str, Any]:
+        """FxTwitter 返回 404 时单次请求 vxTwitter 公共接口。"""
+        api_url = f"https://api.vxtwitter.com/status/{tweet_id}"
+        headers = {
+            "User-Agent": "AstrBotMediaParser",
+            "Accept": "application/json",
+        }
+        proxy = self.proxy_url if self.use_parse_proxy else None
+        async with session.get(
+            api_url,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=Config.DEFAULT_TIMEOUT),
+            proxy=proxy,
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(f"vxTwitter 请求失败，状态码：{response.status}")
+            data = await response.json(content_type=None)
+        return self._parse_vxtwitter_response(data, tweet_id)
 
     @staticmethod
     def _best_video_variant(media: Dict[str, Any]) -> Optional[str]:
@@ -553,9 +697,7 @@ class TwitterParser(BaseVideoParser):
         legacy = user.get("legacy") or {}
         name = identity.get("name") or legacy.get("name") or ""
         screen_name = identity.get("screen_name") or legacy.get("screen_name") or ""
-        return (
-            f"{name}(@{screen_name})" if name and screen_name else (name or screen_name)
-        )
+        return self._format_author(name, screen_name)
 
     @staticmethod
     def _graphql_tweet_text(tweet: Dict[str, Any]) -> str:
@@ -701,9 +843,18 @@ class TwitterParser(BaseVideoParser):
     async def _fetch_media_info(
         self, session: aiohttp.ClientSession, tweet_id: str
     ) -> Dict[str, Any]:
-        """优先 FxTwitter；仅服务不可达/服务端错误时回退 Guest GraphQL。"""
+        """仅在 FxTwitter 返回 404 时尝试 vxTwitter，服务不可用时回退 Guest GraphQL。"""
         try:
             return await self._fetch_fxtwitter_info(session, tweet_id)
+        except FxTwitterNotFoundError:
+            logger.debug("FxTwitter 返回 404，尝试使用 vxTwitter")
+            try:
+                return await self._fetch_vxtwitter_info(session, tweet_id)
+            except asyncio.CancelledError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RuntimeError) as exc:
+                logger.debug(f"vxTwitter 回退失败，保留 FxTwitter 原始错误：{exc}")
+            raise
         except FxTwitterServiceUnavailableError as e:
             logger.warning(f"FxTwitter不可用，尝试GraphQL回退: {e}")
             return await self._fetch_graphql_info(session, tweet_id)
