@@ -262,94 +262,47 @@ class XiaohongshuParser(BaseVideoParser):
                 return await response.text(), str(response.url)
             raise RuntimeError(f"无法获取页面内容，状态码: {response.status}")
 
+    @staticmethod
+    def _normalize_js_literal(raw: str) -> str:
+        """跳过带转义的字符串，只处理状态中的未定义值和数组形式的集合。"""
+        pattern = r'"[^"\\]*(?:\\.[^"\\]*)*"|\bundefined\b|\bnew\s+Set\s*\(\s*(?=\[)|\]\s*\)'
+        open_sets = 0
+
+        def replace(match: re.Match) -> str:
+            nonlocal open_sets
+            token = match.group()
+            if token == "undefined":
+                return "null"
+            if token.startswith("new"):
+                open_sets += 1
+                return ""
+            if token.startswith("]") and open_sets:
+                open_sets -= 1
+                return "]"
+            return token
+
+        normalized = re.sub(pattern, replace, raw)
+        if open_sets:
+            raise RuntimeError("小红书页面状态中的集合未闭合")
+        return normalized
+
     def _extract_initial_state(self, html: str) -> dict:
-        """从HTML中提取window.__INITIAL_STATE__的JSON数据
-
-        Args:
-            html: HTML内容
-
-        Returns:
-            JSON数据字典
-
-        Raises:
-            RuntimeError: 当无法提取JSON数据时
-        """
-        pattern = r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>"
-        match = re.search(pattern, html, re.DOTALL)
-        if match:
-            json_str = match.group(1)
-            json_str = re.sub(r"\bundefined\b", "null", json_str)
-            try:
-                return json.loads(json_str)
-            except json.JSONDecodeError:
-                pass
-
-        start_marker = "window.__INITIAL_STATE__"
-        start_idx = html.find(start_marker)
-        if start_idx == -1:
+        """读取初始化对象，忽略同一脚本中对象之后的分号和其他语句。"""
+        match = re.search(r"window\.__INITIAL_STATE__\s*=\s*(?=\{)", html)
+        if not match:
             raise RuntimeError("无法找到window.__INITIAL_STATE__数据")
 
-        json_start = html.find("{", start_idx)
-        if json_start == -1:
-            raise RuntimeError("无法找到JSON开始位置")
-
-        script_end = html.find("</script>", start_idx)
-        if script_end == -1:
-            script_end = len(html)
-
-        brace_count = 0
-        json_end = json_start
-        in_string = False
-        escape_next = False
-        in_single_quote = False
-
-        search_end = min(script_end, len(html))
-        for i in range(json_start, search_end):
-            char = html[i]
-
-            if escape_next:
-                escape_next = False
-                continue
-
-            if char == "\\":
-                escape_next = True
-                continue
-
-            if char == '"' and not escape_next and not in_single_quote:
-                in_string = not in_string
-                continue
-
-            if char == "'" and not escape_next and not in_string:
-                in_single_quote = not in_single_quote
-                continue
-
-            if not in_string and not in_single_quote:
-                if char == "{":
-                    brace_count += 1
-                elif char == "}":
-                    brace_count -= 1
-                    if brace_count == 0:
-                        json_end = i + 1
-                        break
-
-        if brace_count != 0:
-            raise RuntimeError("无法找到完整的JSON对象")
-
-        json_str = html[json_start:json_end]
-        json_str = re.sub(r"\bundefined\b", "null", json_str)
-
+        end = html.find("</script>", match.end())
+        raw = html[match.end():end if end >= 0 else len(html)]
+        decoder = json.JSONDecoder()
         try:
-            return json.loads(json_str)
-        except json.JSONDecodeError as e:
-            error_pos = getattr(e, "pos", 0)
-            start_debug = max(0, error_pos - 200)
-            end_debug = min(len(json_str), error_pos + 200)
-            error_msg = (
-                f"JSON解析失败: {e}\n"
-                f"错误位置: {error_pos}\n"
-                f"附近内容: {json_str[start_debug:end_debug]}"
-            )
-            raise RuntimeError(error_msg)
+            state, _ = decoder.raw_decode(raw)
+        except json.JSONDecodeError:
+            try:
+                state, _ = decoder.raw_decode(self._normalize_js_literal(raw))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"小红书页面状态解析失败：{exc}") from exc
+        return state
 
     def _clean_topic_tags(self, text: str) -> str:
         """清理简介中的话题标签，将#标签[话题]#格式改为#标签
