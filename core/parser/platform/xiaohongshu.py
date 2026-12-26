@@ -24,9 +24,9 @@ from .base import BaseVideoParser
 
 
 ANDROID_UA = (
-    "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) "
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/142.0.0.0 Mobile Safari/537.36 Edg/142.0.0.0"
+    "Chrome/143.0.0.0 Mobile Safari/537.36"
 )
 
 PC_UA = (
@@ -182,6 +182,20 @@ class XiaohongshuParser(BaseVideoParser):
         if not match:
             return url
         return urlunparse(parsed._replace(path=f"/explore/{match.group(1)}"))
+
+    @classmethod
+    def _build_mobile_note_url(cls, url: str) -> str:
+        """将桌面详情页改写为移动详情页，完整保留查询参数。"""
+        try:
+            parsed = urlparse(url)
+        except (TypeError, ValueError):
+            return url
+        if not cls._is_trusted_xhs_url(url):
+            return url
+        match = re.fullmatch(r"/explore/([^/]+?)/?", parsed.path or "")
+        if not match:
+            return url
+        return urlunparse(parsed._replace(path=f"/discovery/item/{match.group(1)}"))
 
     @classmethod
     def _recover_original_note_url(cls, url: str) -> str:
@@ -678,6 +692,9 @@ class XiaohongshuParser(BaseVideoParser):
             candidate_urls = [preferred_page_url]
             if original_page_url != preferred_page_url:
                 candidate_urls.append(original_page_url)
+            mobile_page_url = self._build_mobile_note_url(original_page_url)
+            if mobile_page_url not in candidate_urls:
+                candidate_urls.append(mobile_page_url)
 
             last_error: Optional[Exception] = None
             note_data = None

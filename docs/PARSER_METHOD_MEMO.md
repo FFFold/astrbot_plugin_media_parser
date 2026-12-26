@@ -409,7 +409,7 @@ xhslink.com / xhslink.cn / xiaohongshu.com / rednote.com
   └─ PC 端：note.noteDetailMap[目标笔记 ID].note
 ```
 
-移动端 `discovery/item` 分享链接只移除 `source` 与 `xhsshare` 参数，随后改写为对应的 PC `explore` 页面并保留其余查询参数；桌面页未取得有效目标数据时，回退到原移动详情页。PC 链接中的访问参数可能影响页面是否返回完整状态，不做额外删除。
+移动端 `discovery/item` 分享链接只移除 `source` 与 `xhsshare` 参数，随后改写为对应的 PC `explore` 页面并保留其余查询参数；桌面页未取得有效目标数据时，回退到原移动详情页；桌面 `explore` 链接未取得有效目标数据时，回退到对应的移动 `discovery/item` 页面。PC 链接中的访问参数可能影响页面是否返回完整状态，不做额外删除。移动端匿名请求须使用一致的现代移动浏览器 UA，携带桌面端 `Edg/` 标记等异常指纹会被重定向到人机验证页。
 
 先按 JSON 读取初始化对象，忽略对象后的分号和其他脚本语句。解码失败时仅在字符串外将 `undefined` 转为 `null`，将 `pendingNoteIds` 等字段中的 `new Set([...])` 还原为数组，保留标题和正文中的同名文本。
 
